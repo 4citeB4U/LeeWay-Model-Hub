@@ -15,7 +15,7 @@ import http from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {randomBytes,timingSafeEqual} from 'node:crypto';
-import {createQualifiedGpuClient} from './qualified-gpu-client.mjs';
+import {createQualifiedGpuClient,getGpuGenerationOutcome} from './qualified-gpu-client.mjs';
 
 const root = new URL('../', import.meta.url);
 const load = path => readFile(new URL(path, root), 'utf8');
@@ -253,7 +253,17 @@ export function createHub({catalog, token, ollamaUrl='http://127.0.0.1:11434',
           await infer(body.message,Object.fromEntries(['requestId','sessionId','maxNewTokens'].filter(key=>body[key]!==undefined).map(key=>[key,body[key]])),
             {signal:abortController.signal});
         return json(res,200,value,origin,allowed);
-      }catch(e){return json(res,e.code||502,{error:safeError(e)},origin,allowed);}
+      }catch(e){
+        const outcome=url.pathname==='/v1/chat'?getGpuGenerationOutcome(e):null;
+        // Only locally generated phase metadata, not a provider's unverified claim.
+        // Never disclose a server-held selection ID to a caller who did not supply it.
+        const correlation=outcome?{
+          effectState:outcome.effectState,generationTransportAttempted:outcome.generationTransportAttempted,safeToRetry:false,
+          ...(body.requestId===outcome.requestId||(body.requestId===undefined&&outcome.generationTransportAttempted)?{requestId:outcome.requestId}:{}),
+          ...(body.sessionId===outcome.sessionId?{sessionId:outcome.sessionId}:{})
+        }:{};
+        return json(res,e.code||502,{error:safeError(e),...correlation},origin,allowed);
+      }
     }
     return json(res,404,{error:'NOT_FOUND'},origin,allowed);
   };

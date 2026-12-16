@@ -25,7 +25,7 @@ const fixture=(options={})=>{
       if(url.endsWith('/v1/capabilities'))return Response.json(capabilities);
       if(url.endsWith('/v1/models/activate'))return Response.json(options.activation?.(body)||{
         serviceId:'leeway.gpu.service',modelId:body.modelId,activeModel:body.modelId,
-        backend:'LEEWAY_GPU',activation:'SELECTED_NO_MODEL_EXECUTION'});
+        backend:'LEEWAY_GPU',activation:'SELECTED_NO_MODEL_EXECUTION',sessionId:'provider-issued-session-1'});
       if(url.endsWith('/v1/generate')){
         await options.beforeGenerate?.({body,request});
         const result={serviceId:'leeway.gpu.service',modelId:body.modelId,backend:'LEEWAY_GPU',
@@ -80,6 +80,7 @@ test('authenticated qualified route preserves fresh request, session, and comple
   assert.equal(selected.status,200);const activation=await selected.json();
   assert.equal(activation.modelWarmState,'SELECTED_NO_MODEL_EXECUTION');
   assert.equal(activation.modelWarmRequestedAt,null);
+  assert.equal(activation.sessionId,'provider-issued-session-1');
   const response=await service.post('/v1/chat',{message:'fixture prompt',requestId:'request-1',sessionId:activation.sessionId,maxNewTokens:4});
   assert.equal(response.status,200);const answer=await response.json();
   assert.equal(answer.requestId,'request-1');assert.equal(answer.sessionId,activation.sessionId);
@@ -92,6 +93,7 @@ test('authenticated qualified route preserves fresh request, session, and comple
   assert.equal(answer.executionBinding.learningLedgerReceiptSha256,'a'.repeat(64));
   assert.equal(f.verifiedResults.length,1);assert.equal(f.verifiedResults[0].clientId,'model-hub-fixture');
   assert.equal(f.verifiedResults[0].request.prompt,'fixture prompt');
+  assert.equal(f.calls.find(call=>call.url.endsWith('/v1/generate')).body.sessionId,'provider-issued-session-1');
   assert.ok(f.calls.every(call=>call.headers.authorization==='Bearer private-upstream-fixture'));
   assert.ok(f.calls.every(call=>call.redirect==='error'));
   assert.ok(f.calls.every(call=>!(JSON.stringify(call.body)||'').includes('private-upstream-fixture')));
@@ -205,4 +207,32 @@ test('endpoint adapters require HTTPS off-host and deny credential-bearing URLs'
     assert.throws(()=>createQualifiedGpuClient({endpoint}),/HTTPS_OR_LOOPBACK/);
   assert.doesNotThrow(()=>createQualifiedGpuClient({endpoint:'http://127.0.0.1:4178'}));
   assert.doesNotThrow(()=>createQualifiedGpuClient({endpoint:'https://gpu.example.invalid/service'}));
+});
+
+// LEEWAY REGION: LEEWAY.MODEL_HUB.PROVIDER_SESSION.REGRESSION
+// WHO: ChatGPT outside engineering support; WHEN: 2026-12-16.
+// WHAT: preserve original provider-issued identity; WHY: coordinated GPU #37 release.
+// WHERE: original consumer boundary; HOW: synthetic HTTP fixtures, no live grant.
+test('missing or malformed provider-issued activation session is rejected before generation',async()=>{
+  for(const sessionId of [undefined,null,'','has spaces',123,'x'.repeat(161)]){
+    const f=fixture({startup:{gpuRequired:true},activation:body=>({
+      serviceId:'leeway.gpu.service',modelId:body.modelId,activeModel:body.modelId,
+      backend:'LEEWAY_GPU',activation:'SELECTED_NO_MODEL_EXECUTION',sessionId})});
+    await assert.rejects(()=>f.hub.select('fixture-model'),/GPU_ACTIVATION_SESSION_INVALID/);
+    assert.equal(f.hub.getState().activeId,null);
+    assert.equal(f.calls.filter(call=>call.url.endsWith('/v1/generate')).length,0);
+  }
+});
+test('a failed replacement activation preserves the prior provider-issued session',async()=>{
+  let issued='original-provider-session';
+  const f=fixture({startup:{gpuRequired:true},activation:body=>({
+    serviceId:'leeway.gpu.service',modelId:body.modelId,activeModel:body.modelId,
+    backend:'LEEWAY_GPU',activation:'SELECTED_NO_MODEL_EXECUTION',sessionId:issued})});
+  await f.hub.select('fixture-model');
+  issued=undefined;
+  await assert.rejects(()=>f.hub.select('fixture-model'),/GPU_ACTIVATION_SESSION_INVALID/);
+  const output=await f.hub.infer('fixture prompt');
+  assert.equal(output.sessionId,'original-provider-session');
+  // Fixture only: live provider may invalidate previous selection on failed transport;
+  // its own strict session check remains authoritative.
 });

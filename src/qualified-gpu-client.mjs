@@ -26,13 +26,13 @@ function endpointUrl(endpoint){
 export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
   authenticateGpuRequest,verifyGpuQualification,verifyGpuResult}={}){
   const base=endpoint?endpointUrl(endpoint):'';
-  const authenticate=typeof authenticateGpuRequest==='function'?authenticateGpuRequest:
-    token?async()=>({clientId:'leeway.model-hub',headers:{authorization:'Bearer '+token}}):null;
+  // A bare startup token cannot establish a trusted tenant principal.
+  const authenticate=typeof authenticateGpuRequest==='function'?authenticateGpuRequest:null;
   const bound=!!base&&!!authenticate&&typeof verifyGpuQualification==='function'&&typeof verifyGpuResult==='function';
 
   async function principal(operation,request){
     let auth;try{auth=await authenticate({operation,endpoint:base,...request})}catch{fail('GPU_AUTHENTICATION_CAPABILITY_REJECTED')}
-    if(!ID.test(auth?.clientId||'')||!auth.headers||typeof auth.headers!=='object'||Array.isArray(auth.headers))
+    if(typeof auth?.clientId!=='string'||!ID.test(auth.clientId)||typeof auth.tenantId!=='string'||!ID.test(auth.tenantId)||!auth.headers||typeof auth.headers!=='object'||Array.isArray(auth.headers))
       fail('GPU_AUTHENTICATION_CAPABILITY_REJECTED');
     const headers={};
     for(const [name,value]of Object.entries(auth.headers)){
@@ -42,7 +42,7 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
       headers[key]=value;
     }
     if(!headers.authorization&&!headers['x-leeway-client-proof'])fail('GPU_AUTHENTICATION_CAPABILITY_REJECTED');
-    return {clientId:auth.clientId,headers};
+    return {clientId:auth.clientId,tenantId:auth.tenantId,headers};
   }
 
   async function call(path,{auth,body,timeout=90000,signal}={}){
@@ -74,7 +74,7 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
     if(c.serviceId!==SERVICE||c.schema!=='leeway.gpu.inference.v1'||c.modelInference!==true||c.gpuVerified!==true||
       !ID.test(c.receiptId||'')||!Array.isArray(c.models)||c.models.length<1||c.models.length>128||
       c.models.some(id=>!ID.test(id))||new Set(c.models).size!==c.models.length)fail('GPU_QUALIFICATION_CONTRACT_INVALID');
-    let verified=false;try{verified=await verifyGpuQualification({capabilities:c,endpoint:base,clientId:auth.clientId})}catch{}
+    let verified=false;try{verified=await verifyGpuQualification({capabilities:c,endpoint:base,clientId:auth.clientId,tenantId:auth.tenantId})}catch{}
     if(verified!==true)
       fail('GPU_QUALIFICATION_NOT_INDEPENDENTLY_VERIFIED');
     return c;
@@ -100,16 +100,17 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
     // The qualified provider owns the activation session. A Hub-generated UUID
     // cannot authorize generation against a provider-issued selection.
     if(typeof result.sessionId!=='string'||!ID.test(result.sessionId))fail('GPU_ACTIVATION_SESSION_INVALID');
-    return snapshot({...result,clientId:auth.clientId});
+    return snapshot({...result,clientId:auth.clientId,tenantId:auth.tenantId});
   }
 
-  async function generate({modelId,prompt,requestId=randomUUID(),sessionId,maxNewTokens=32},{expectedClientId,signal}={}){
+  async function generate({modelId,prompt,requestId=randomUUID(),sessionId,maxNewTokens=32},{expectedClientId,expectedTenantId,signal}={}){
     if(!bound)fail('GPU_TRUSTED_CONSUMER_BINDING_REQUIRED');
     if(!ID.test(modelId||'')||!ID.test(requestId)||!ID.test(sessionId||'')||typeof prompt!=='string'||!prompt.trim()||
       prompt.length>4096||!Number.isSafeInteger(maxNewTokens)||maxNewTokens<1||maxNewTokens>64)fail('GPU_GENERATION_REQUEST_INVALID');
     const request=snapshot({modelId,prompt,requestId,sessionId,maxNewTokens});
     const auth=await principal('generate',{modelId,requestId,sessionId});
     if(auth.clientId!==expectedClientId)fail('GPU_AUTHENTICATED_CLIENT_CHANGED');
+    if(auth.tenantId!==expectedTenantId)fail('GPU_AUTHENTICATED_TENANT_CHANGED');
     const c=await qualified(auth,signal);if(!c.models.includes(modelId))fail('GPU_MODEL_NOT_QUALIFIED');
     const result=await call('/v1/generate',{auth,body:request,signal});const e=result.executionBinding;
     if(result.serviceId!==SERVICE||result.modelId!==modelId||result.backend!=='LEEWAY_GPU'||
@@ -117,7 +118,7 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
       result.canonicalReceiptIssued!==true||typeof result.text!=='string'||!result.text.trim()||result.text.length>12000||
       e?.requestId!==requestId||e?.sessionId!==sessionId||evidenceHashes.some(key=>!SHA.test(e?.[key]||'')))
       fail('GPU_EXECUTION_EVIDENCE_INCOMPLETE_OR_MISMATCHED');
-    let verified=false;try{verified=await verifyGpuResult({request,result,qualification:c,endpoint:base,clientId:auth.clientId})}catch{}
+    let verified=false;try{verified=await verifyGpuResult({request,result,qualification:c,endpoint:base,clientId:auth.clientId,tenantId:auth.tenantId})}catch{}
     if(verified!==true)
       fail('GPU_RESULT_NOT_INDEPENDENTLY_VERIFIED');
     return snapshot({...result,verification:'TRUSTED_CONSUMER_VERIFIED'});

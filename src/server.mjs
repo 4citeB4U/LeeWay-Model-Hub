@@ -192,7 +192,7 @@ export function createHub({catalog, token, ollamaUrl='http://127.0.0.1:11434',
       if(options.sessionId!==undefined&&options.sessionId!==gpuSession.sessionId)
         throw Object.assign(Error('GPU_SESSION_MISMATCH'),{code:400});
       const answer=await qualifiedGpu.generate({modelId:activeId,prompt:message,...options,sessionId:gpuSession.sessionId},
-        {expectedClientId:gpuSession.clientId,signal});
+        {expectedClientId:gpuSession.clientId,expectedTenantId:gpuSession.tenantId,signal});
       return {...answer,elapsedMs:Math.round(performance.now()-start),gpuClaim:'TRUSTED_CONSUMER_VERIFIED_REQUEST'};
     }
     const reply=await ollama('/api/generate',{method:'POST',

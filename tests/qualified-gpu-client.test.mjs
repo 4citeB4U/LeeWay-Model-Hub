@@ -16,7 +16,7 @@ const fixture=(options={})=>{
   const capabilities={schema:'leeway.gpu.inference.v1',serviceId:'leeway.gpu.service',
     modelInference:true,gpuVerified:true,receiptId:'fixture-qualification',models:['fixture-model']};
   const startup={catalog,token:'owner-fixture',gpuUrl:'https://gpu.example.invalid/service',
-    authenticateGpuRequest:async()=>({clientId:'model-hub-fixture',headers:{authorization:'Bearer private-upstream-fixture'}}),
+    authenticateGpuRequest:async()=>({clientId:'model-hub-fixture',tenantId:'fixture-tenant',headers:{authorization:'Bearer private-upstream-fixture'}}),
     verifyGpuQualification:async({capabilities:c})=>c.receiptId==='fixture-qualification',
     verifyGpuResult:async context=>{verifiedResults.push(context);return context.result.text==='fixture-output';},
     fetchImpl:async(url,request={})=>{
@@ -153,7 +153,7 @@ test('qualification is rechecked before each generation and removed models canno
 
 test('client identity drift and foreign sessions stop before generation',async()=>{
   let clientId='first-client';
-  const f=fixture({startup:{authenticateGpuRequest:async()=>({clientId,headers:{authorization:'Bearer test'}})}});
+  const f=fixture({startup:{authenticateGpuRequest:async()=>({clientId,tenantId:'fixture-tenant',headers:{authorization:'Bearer test'}})}});
   await f.hub.select('fixture-model','LEEWAY_GPU');
   await assert.rejects(()=>f.hub.infer('prompt',{sessionId:'foreign-session'}),/SESSION_MISMATCH/);
   clientId='different-client';await assert.rejects(()=>f.hub.infer('prompt'),/AUTHENTICATED_CLIENT_CHANGED/);
@@ -175,7 +175,7 @@ test('a generation holds the provider-selection lock until its request completes
 test('caller cancellation is propagated to the qualified GPU HTTP request',async()=>{
   let generatedSignal;
   const client=createQualifiedGpuClient({endpoint:'https://gpu.example.invalid',
-    authenticateGpuRequest:async()=>({clientId:'model-hub-fixture',headers:{authorization:'Bearer test'}}),
+    authenticateGpuRequest:async()=>({clientId:'model-hub-fixture',tenantId:'fixture-tenant',headers:{authorization:'Bearer test'}}),
     verifyGpuQualification:async()=>true,verifyGpuResult:async()=>true,
     fetchImpl:async(url,request={})=>{
       if(url.endsWith('/v1/capabilities'))return Response.json({schema:'leeway.gpu.inference.v1',serviceId:'leeway.gpu.service',
@@ -188,7 +188,7 @@ test('caller cancellation is propagated to the qualified GPU HTTP request',async
     }});
   const controller=new AbortController();
   const pending=client.generate({modelId:'fixture-model',prompt:'cancel me',sessionId:'session-1'},
-    {expectedClientId:'model-hub-fixture',signal:controller.signal});
+    {expectedClientId:'model-hub-fixture',expectedTenantId:'fixture-tenant',signal:controller.signal});
   await new Promise(resolve=>setImmediate(resolve));controller.abort();
   await assert.rejects(pending,/UPSTREAM_UNAVAILABLE/);assert.equal(generatedSignal.aborted,true);
 });
@@ -235,4 +235,14 @@ test('a failed replacement activation preserves the prior provider-issued sessio
   assert.equal(output.sessionId,'original-provider-session');
   // Fixture only: live provider may invalidate previous selection on failed transport;
   // its own strict session check remains authoritative.
+});
+
+test('trusted tenant is mandatory and tenant drift stops before generation',async()=>{
+ let tenantId;
+ const f=fixture({startup:{gpuRequired:true,authenticateGpuRequest:async()=>({clientId:'shared-client',tenantId,headers:{authorization:'Bearer fixture-only'}})}});
+ await assert.rejects(()=>f.hub.select('fixture-model'),/GPU_AUTHENTICATION_CAPABILITY_REJECTED/);
+ assert.equal(f.calls.length,0);
+ tenantId='tenant-a';await f.hub.select('fixture-model');tenantId='tenant-b';
+ await assert.rejects(()=>f.hub.infer('fixture prompt'),/GPU_AUTHENTICATED_TENANT_CHANGED/);
+ assert.equal(f.calls.filter(call=>call.url.endsWith('/v1/generate')).length,0);
 });

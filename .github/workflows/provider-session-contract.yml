@@ -35,7 +35,16 @@ jobs:
           persist-credentials: false
       - name: Verify pinned producer revision
         run: test "$(git -C .integration/gpu rev-parse HEAD)" = 41e7b597a7d982dcf78e9db8812eb825eb67659b
+      - uses: actions/checkout@v4
+        with:
+          repository: 4citeB4U/LEEWAY-DEVICE-BRIDGE
+          ref: 483c3d1a4b64cabcc67d8f1bc60fd15315eabd11
+          path: .integration/bridge
+          persist-credentials: false
+      - name: Verify pinned Bridge transport revision
+        run: test "$(git -C .integration/bridge rev-parse HEAD)" = 483c3d1a4b64cabcc67d8f1bc60fd15315eabd11
       - name: Cross-repository provider and consumer integration
         env:
           LEEWAY_TEST_GPU_ROOT: .integration/gpu
+          LEEWAY_TEST_BRIDGE_ROOT: .integration/bridge
         run: node --test tests/provider-session-cross-repo.integration.mjs

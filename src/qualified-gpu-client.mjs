@@ -5,6 +5,10 @@ import {randomUUID} from 'node:crypto';
 const SERVICE='leeway.gpu.service';
 const ID=/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$/;
 const SHA=/^[a-f0-9]{64}$/;
+const validId=v=>typeof v==='string'&&ID.test(v);
+// Local correlation metadata only; not a remote receipt or proof of effect.
+const generationOutcomes=new WeakMap();
+export const getGpuGenerationOutcome=error=>generationOutcomes.get(error)??null;
 const evidenceHashes=['requestHash','resultHash','modelSha256','tokenizerSha256','implementationSha256',
   'formulaReceiptSha256','formulaReplaySha256','ldWmdReceiptSha256','continuumReceiptSha256',
   'postReceiptSha256','commitAttestationSha256','receiptLedgerReceiptSha256','learningLedgerReceiptSha256'];
@@ -111,26 +115,37 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
 
   async function generate({modelId,prompt,requestId=randomUUID(),sessionId,maxNewTokens=32},{expectedClientId,expectedTenantId,signal}={}){
     if(!bound)fail('GPU_TRUSTED_CONSUMER_BINDING_REQUIRED');
-    if(!ID.test(modelId||'')||!ID.test(requestId)||!ID.test(sessionId||'')||typeof prompt!=='string'||!prompt.trim()||
+    if(!validId(modelId)||!validId(requestId)||!validId(sessionId)||typeof prompt!=='string'||!prompt.trim()||
       prompt.length>4096||!Number.isSafeInteger(maxNewTokens)||maxNewTokens<1||maxNewTokens>64)fail('GPU_GENERATION_REQUEST_INVALID');
-    requireActive(signal);
-    const request=snapshot({modelId,prompt,requestId,sessionId,maxNewTokens});
-    const auth=await principal('generate',{modelId,requestId,sessionId});
-    requireActive(signal);
-    if(auth.clientId!==expectedClientId)fail('GPU_AUTHENTICATED_CLIENT_CHANGED');
-    if(auth.tenantId!==expectedTenantId)fail('GPU_AUTHENTICATED_TENANT_CHANGED');
-    const c=await qualified(auth,signal);requireActive(signal);if(!c.models.includes(modelId))fail('GPU_MODEL_NOT_QUALIFIED');
-    const result=await call('/v1/generate',{auth,body:request,signal});requireActive(signal);const e=result.executionBinding;
-    if(result.serviceId!==SERVICE||result.modelId!==modelId||result.backend!=='LEEWAY_GPU'||
-      result.requestId!==requestId||result.sessionId!==sessionId||result.execution!=='LEEWAY_QUANTIZED_WGSL_GRAPH'||
-      result.canonicalReceiptIssued!==true||typeof result.text!=='string'||!result.text.trim()||result.text.length>12000||
-      e?.requestId!==requestId||e?.sessionId!==sessionId||evidenceHashes.some(key=>!SHA.test(e?.[key]||'')))
-      fail('GPU_EXECUTION_EVIDENCE_INCOMPLETE_OR_MISMATCHED');
-    let verified=false;try{verified=await verifyGpuResult({request,result,qualification:c,endpoint:base,clientId:auth.clientId,tenantId:auth.tenantId})}catch{}
-    requireActive(signal);
-    if(verified!==true)
-      fail('GPU_RESULT_NOT_INDEPENDENTLY_VERIFIED');
-    return snapshot({...result,verification:'TRUSTED_CONSUMER_VERIFIED'});
+    let generationTransportAttempted=false;
+    try{
+      requireActive(signal);
+      const request=snapshot({modelId,prompt,requestId,sessionId,maxNewTokens});
+      const auth=await principal('generate',{modelId,requestId,sessionId});
+      requireActive(signal);
+      if(auth.clientId!==expectedClientId)fail('GPU_AUTHENTICATED_CLIENT_CHANGED');
+      if(auth.tenantId!==expectedTenantId)fail('GPU_AUTHENTICATED_TENANT_CHANGED');
+      const c=await qualified(auth,signal);requireActive(signal);if(!c.models.includes(modelId))fail('GPU_MODEL_NOT_QUALIFIED');
+      generationTransportAttempted=true;
+      const result=await call('/v1/generate',{auth,body:request,signal});requireActive(signal);const e=result.executionBinding;
+      if(result.serviceId!==SERVICE||result.modelId!==modelId||result.backend!=='LEEWAY_GPU'||
+        result.requestId!==requestId||result.sessionId!==sessionId||result.execution!=='LEEWAY_QUANTIZED_WGSL_GRAPH'||
+        result.canonicalReceiptIssued!==true||typeof result.text!=='string'||!result.text.trim()||result.text.length>12000||
+        e?.requestId!==requestId||e?.sessionId!==sessionId||evidenceHashes.some(key=>!SHA.test(e?.[key]||'')))
+        fail('GPU_EXECUTION_EVIDENCE_INCOMPLETE_OR_MISMATCHED');
+      let verified=false;try{verified=await verifyGpuResult({request,result,qualification:c,endpoint:base,clientId:auth.clientId,tenantId:auth.tenantId})}catch{}
+      requireActive(signal);
+      if(verified!==true)
+        fail('GPU_RESULT_NOT_INDEPENDENTLY_VERIFIED');
+      return snapshot({...result,verification:'TRUSTED_CONSUMER_VERIFIED'});
+    }catch(cause){
+      // Preserve known local error classification, never trust upstream phase metadata.
+      const error=cause instanceof Error&&cause.code===503&&/^GPU_[A-Z0-9_]+$/.test(cause.message)?cause:
+        Object.assign(Error('GPU_GENERATION_FAILED'),{code:503});
+      generationOutcomes.set(error,Object.freeze({requestId,sessionId,generationTransportAttempted,
+        effectState:generationTransportAttempted?'UNKNOWN_RECONCILE':'NOT_DISPATCHED',safeToRetry:false}));
+      throw error;
+    }
   }
 
   return Object.freeze({capabilities,activateModel,generate});

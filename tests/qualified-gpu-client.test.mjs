@@ -190,7 +190,7 @@ test('caller cancellation is propagated to the qualified GPU HTTP request',async
   const pending=client.generate({modelId:'fixture-model',prompt:'cancel me',sessionId:'session-1'},
     {expectedClientId:'model-hub-fixture',expectedTenantId:'fixture-tenant',signal:controller.signal});
   await new Promise(resolve=>setImmediate(resolve));controller.abort();
-  await assert.rejects(pending,/UPSTREAM_UNAVAILABLE/);assert.equal(generatedSignal.aborted,true);
+  await assert.rejects(pending,/GPU_REQUEST_CANCELLED/);assert.equal(generatedSignal.aborted,true);
 });
 
 test('request JSON cannot supply a provider URL, credentials, verifier, or alternate model',async t=>{

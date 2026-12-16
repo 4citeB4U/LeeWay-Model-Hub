@@ -76,7 +76,7 @@ The Hub consumes the existing **LeeWay Edge GPU** service identity, `leeway.gpu.
 
 Trusted deployment startup supplies these functions to `createHub(...)` or `start(...)`:
 
-- `authenticateGpuRequest({operation, endpoint, modelId?, requestId?, sessionId?})` returns `{clientId, headers}`. Only `authorization` or `x-leeway-client-proof` headers are accepted. The existing startup-only `gpuToken` remains an alternative authentication adapter with client identity `leeway.model-hub`.
+- `authenticateGpuRequest({operation, endpoint, modelId?, requestId?, sessionId?})` returns `{clientId, tenantId, headers}`. Only `authorization` or `x-leeway-client-proof` headers are accepted. A startup-only token cannot establish tenant identity; the trusted authentication callback is required. The verified transport must derive both client and tenant from authenticated claims, never request JSON.
 - `verifyGpuQualification({capabilities, endpoint, clientId})` independently verifies the existing issuer's qualification, trusted source/model identities, scope, freshness, and revocation. It must return primitive `true` after verification. Shape checks and `gpuVerified:true` are insufficient.
 - `verifyGpuResult({request, result, qualification, endpoint, clientId})` independently verifies the exact request, authenticated client, decoded output, model/tokenizer/implementation identities, Formula and replay receipts, LDWMD lease, Continuum readback, POST, commit attestation, Receipt Ledger and Learning Ledger evidence. It must return primitive `true` after verification.
 

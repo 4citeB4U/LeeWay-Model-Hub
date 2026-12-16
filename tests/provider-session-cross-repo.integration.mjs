@@ -24,7 +24,7 @@ const {syntheticModelPlan}=await load('tests/fixtures/portable-model-plan.mjs');
 const {canonicalGpuSigningBytes}=await load('sdk/signing-json.mjs');
 const {inferenceHash,snapshotInferenceRequest}=await load('core/inference-contract.mjs');
 
-async function fixture(){
+async function fixture({cancelAt,controller}={}){
  const plan=syntheticModelPlan(),modelId='fixture-model',calls=[],executions=[];
  const pair=await crypto.subtle.generateKey('Ed25519',true,['sign','verify']);
  const body={serviceId:'leeway.gpu.service',deviceId:'diagnostic-device',platform:'LINUX',
@@ -62,16 +62,16 @@ async function fixture(){
  }});
  let clientId='fixture-client',tenantId='fixture-tenant',verificationCalls=0,issued;
  const client=createQualifiedGpuClient({endpoint:'https://gpu.example.invalid',
- authenticateGpuRequest:async()=>({clientId,tenantId,headers:{authorization:'Bearer fixture-only'}}),
- verifyGpuQualification:async({capabilities})=>capabilities.receiptId==='fixture-only',
- verifyGpuResult:async({request,result})=>{verificationCalls++;return request.sessionId===result.sessionId&&result.text==='4';},
+ authenticateGpuRequest:async({operation})=>{if(operation==='generate'&&cancelAt==='principal')controller.abort();return {clientId,tenantId,headers:{authorization:'Bearer fixture-only'}};},
+ verifyGpuQualification:async({capabilities})=>{if(issued&&cancelAt==='qualification')controller.abort();return capabilities.receiptId==='fixture-only';},
+ verifyGpuResult:async({request,result})=>{verificationCalls++;if(cancelAt==='verification')controller.abort();return request.sessionId===result.sessionId&&result.text==='4';},
  fetchImpl:async(url,req)=>{
    const path=new URL(url).pathname,body=req.body?JSON.parse(req.body):undefined,options={client:{clientId,tenantId},signal:req.signal};
    calls.push({path,body});
    try{
     if(path==='/v1/capabilities')return Response.json(await provider.capabilities());
     if(path==='/v1/models/activate'){issued=await provider.activateModel(body,options);return Response.json(issued);}
-    if(path==='/v1/generate')return Response.json(await provider.generate(body,options));
+    if(path==='/v1/generate'){const result=await provider.generate(body,options);if(cancelAt==='transport')controller.abort();return Response.json(result);}
     throw Error('UNEXPECTED_ROUTE');
    }catch(e){return Response.json({error:e.code||e.message},{status:409});}
  }});
@@ -155,4 +155,18 @@ test('original Bridge rejects caller tenant override and has no team activation 
  assert.equal(generate.status,400);
  assert.equal(f.observed.length,0);assert.equal(f.executions.length,0);
  t.diagnostic('KNOWN_TEAM_TRANSPORT_GAP_REPRODUCED: team activation route absent, parentTurnId rejected; no bypass.');
+});
+
+test('Robert peer regression: cancellation before dispatch or after synthetic execution withholds response',async t=>{
+ for(const stage of ['already','principal','qualification','transport','verification']){
+   const controller=new AbortController(),f=await fixture({cancelAt:stage,controller});
+   const a=await f.client.activateModel({modelId:'fixture-model'});
+   if(stage==='already')controller.abort();
+   await assert.rejects(f.client.generate({modelId:'fixture-model',prompt:'a',sessionId:a.sessionId,maxNewTokens:1},
+      {expectedClientId:a.clientId,expectedTenantId:a.tenantId,signal:controller.signal}),/GPU_REQUEST_CANCELLED/);
+   const expected=['transport','verification'].includes(stage)?1:0;
+   assert.equal(f.executions.length,expected,stage);
+   assert.equal(f.calls.filter(x=>x.path==='/v1/generate').length,expected,stage);
+   t.diagnostic(stage+': executor invocations='+expected+'; no response released; remote effect cessation NOT PROVEN');
+ }
 });

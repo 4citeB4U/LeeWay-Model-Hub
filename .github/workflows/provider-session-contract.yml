@@ -12,6 +12,7 @@ on:
     paths:
       - 'src/qualified-gpu-client.mjs'
       - 'tests/qualified-gpu-client.test.mjs'
+      - 'tests/provider-session-cross-repo.integration.mjs'
       - '.github/workflows/provider-session-contract.yml'
 permissions:
   contents: read
@@ -26,3 +27,15 @@ jobs:
           node-version: '24'
       - run: npm run check
       - run: npm test
+      - uses: actions/checkout@v4
+        with:
+          repository: 4citeB4U/LeeWay-Edge-GPU
+          ref: a1cbc7c5c434a50d502bed2c9828f455691cf3b5
+          path: .integration/gpu
+          persist-credentials: false
+      - name: Verify pinned producer revision
+        run: test "$(git -C .integration/gpu rev-parse HEAD)" = a1cbc7c5c434a50d502bed2c9828f455691cf3b5
+      - name: Cross-repository provider and consumer integration
+        env:
+          LEEWAY_TEST_GPU_ROOT: .integration/gpu
+        run: node --test tests/provider-session-cross-repo.integration.mjs

@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {createHub} from '../src/server.mjs';
-import {createQualifiedGpuClient} from '../src/qualified-gpu-client.mjs';
+import {createQualifiedGpuClient,getGpuGenerationOutcome} from '../src/qualified-gpu-client.mjs';
 
 const catalog={models:[{id:'fixture-model',displayName:'Fixture model',weightLicense:'fixture',ollama:'fixture:model'},
   {id:'other-model',displayName:'Other model',weightLicense:'fixture',ollama:'other:model'}]};
@@ -245,4 +245,52 @@ test('trusted tenant is mandatory and tenant drift stops before generation',asyn
  tenantId='tenant-a';await f.hub.select('fixture-model');tenantId='tenant-b';
  await assert.rejects(()=>f.hub.infer('fixture prompt'),/GPU_AUTHENTICATED_TENANT_CHANGED/);
  assert.equal(f.calls.filter(call=>call.url.endsWith('/v1/generate')).length,0);
+});
+
+// Robert/Lex/Mac peer correction: local operation phase is not remote effect proof.
+test('generation failures preserve local correlation and reject automatic retry',async()=>{
+ for(const [stage,attempted] of [['pre-abort',false],['principal',false],['tenant',false],['qualification',false],['transport',true],['result',true],['verify',true],['late-abort',true]]){
+   const ctl=new AbortController();let calls=0,activated=false;
+   const f=fixture({startup:{
+     gpuRequired:true,
+     authenticateGpuRequest:async({operation})=>{
+       if(operation==='generate'&&stage==='principal')throw Error('private diagnostic');
+       return {clientId:'model-hub-fixture',tenantId:operation==='generate'&&stage==='tenant'?'other-tenant':'fixture-tenant',headers:{authorization:'Bearer fixture'}};
+     },
+     verifyGpuQualification:async()=>!(activated&&stage==='qualification'),
+     verifyGpuResult:async()=>stage!=='verify',
+   },beforeGenerate:()=>{calls++;if(stage==='transport')throw Error('private upstream error');if(stage==='late-abort')ctl.abort();},
+     mutateResult:r=>{if(stage==='result')r.requestId='untrusted-other';}});
+   const client=createQualifiedGpuClient({endpoint:f.startup.gpuUrl,...f.startup});
+   // Explicit endpoint is required by the consumer, and callbacks are fixture-only.
+   const a=await client.activateModel({modelId:'fixture-model'});activated=true;
+   if(stage==='pre-abort')ctl.abort();
+   await assert.rejects(()=>client.generate({modelId:'fixture-model',prompt:'test',requestId:'correlation-1',sessionId:a.sessionId},
+     {expectedClientId:a.clientId,expectedTenantId:a.tenantId,signal:ctl.signal}),error=>{
+       const outcome=getGpuGenerationOutcome(error);
+       assert.deepEqual(outcome,{requestId:'correlation-1',sessionId:a.sessionId,generationTransportAttempted:attempted,effectState:attempted?'UNKNOWN_RECONCILE':'NOT_DISPATCHED',safeToRetry:false},stage);
+       assert.ok(Object.isFrozen(outcome));assert.ok(!error.message.includes('private'));return true;
+     });
+   assert.equal(calls,attempted?1:0,stage);
+ }
+});
+test('authenticated Hub HTTP error preserves only safe local generation correlation',async t=>{
+ const f=fixture({startup:{gpuRequired:true},mutateResult:r=>{r.requestId='forged-upstream';r.effectState='NOT_DISPATCHED';r.safeToRetry=true;}});
+ const service=await serve(f.hub,t);
+ const a=await (await service.post('/v1/models/activate',{modelId:'fixture-model'})).json();
+ const res=await service.post('/v1/chat',{message:'test',requestId:'request-local',sessionId:a.sessionId});
+ assert.equal(res.status,503);assert.deepEqual(await res.json(),{
+   error:'GPU_EXECUTION_EVIDENCE_INCOMPLETE_OR_MISMATCHED',effectState:'UNKNOWN_RECONCILE',generationTransportAttempted:true,safeToRetry:false,requestId:'request-local',sessionId:a.sessionId});
+ const res2=await service.post('/v1/chat',{message:'test'});
+ const result=await res2.json();
+ assert.equal(result.effectState,'UNKNOWN_RECONCILE');assert.equal(result.safeToRetry,false);
+ assert.equal(typeof result.requestId,'string');assert.equal('sessionId' in result,false);
+});
+test('invalid identifiers and unrelated errors cannot create trusted generation metadata',async()=>{
+ const f=fixture(),client=createQualifiedGpuClient({endpoint:f.startup.gpuUrl,...f.startup});
+ const a=await client.activateModel({modelId:'fixture-model'});
+ await assert.rejects(()=>client.generate({modelId:'fixture-model',prompt:'test',requestId:{toString:()=> 'forged'},sessionId:a.sessionId}),error=>{
+   assert.equal(error.message,'GPU_GENERATION_REQUEST_INVALID');assert.equal(getGpuGenerationOutcome(error),null);return true;
+ });
+ assert.equal(getGpuGenerationOutcome(Object.assign(Error('fake'),{effectState:'UNKNOWN_RECONCILE'})),null);
 });

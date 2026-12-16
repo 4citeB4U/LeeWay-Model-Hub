@@ -97,7 +97,10 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
     const result=await call('/v1/models/activate',{auth,body:{modelId},timeout:70000});
     if(result.serviceId!==SERVICE||result.modelId!==modelId||result.activeModel!==modelId||result.backend!=='LEEWAY_GPU'||
       result.activation!=='SELECTED_NO_MODEL_EXECUTION')fail('GPU_ACTIVATION_IDENTITY_MISMATCH');
-    return snapshot({...result,clientId:auth.clientId,sessionId:randomUUID()});
+    // The qualified provider owns the activation session. A Hub-generated UUID
+    // cannot authorize generation against a provider-issued selection.
+    if(typeof result.sessionId!=='string'||!ID.test(result.sessionId))fail('GPU_ACTIVATION_SESSION_INVALID');
+    return snapshot({...result,clientId:auth.clientId});
   }
 
   async function generate({modelId,prompt,requestId=randomUUID(),sessionId,maxNewTokens=32},{expectedClientId,signal}={}){

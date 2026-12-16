@@ -9,6 +9,7 @@ const evidenceHashes=['requestHash','resultHash','modelSha256','tokenizerSha256'
   'formulaReceiptSha256','formulaReplaySha256','ldWmdReceiptSha256','continuumReceiptSha256',
   'postReceiptSha256','commitAttestationSha256','receiptLedgerReceiptSha256','learningLedgerReceiptSha256'];
 const fail=code=>{throw Object.assign(Error(code),{code:503});};
+const requireActive=signal=>{if(signal?.aborted)fail('GPU_REQUEST_CANCELLED');};
 const snapshot=value=>{
   const copy=structuredClone(value);
   const freeze=item=>{if(item&&typeof item==='object'&&!Object.isFrozen(item)){Object.values(item).forEach(freeze);Object.freeze(item);}return item;};
@@ -46,13 +47,16 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
   }
 
   async function call(path,{auth,body,timeout=90000,signal}={}){
+    requireActive(signal);
     const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeout);
     const abort=()=>controller.abort();
     if(signal?.aborted)controller.abort();else signal?.addEventListener('abort',abort,{once:true});
     try{
+      requireActive(signal);
       const response=await fetchImpl(base+path,{method:body===undefined?'GET':'POST',redirect:'error',
         headers:{'content-type':'application/json',...auth.headers},
         ...(body===undefined?{}:{body:JSON.stringify(body)}),signal:controller.signal});
+      requireActive(signal);
       if(!response.ok)fail('GPU_UPSTREAM_HTTP_'+response.status);
       if(!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')||''))fail('GPU_RESPONSE_JSON_REQUIRED');
       const reader=response.body?.getReader();let raw='';
@@ -64,8 +68,9 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
       }else{raw=await response.text();if(Buffer.byteLength(raw)>256*1024)fail('GPU_RESPONSE_TOO_LARGE');}
       let value;try{value=JSON.parse(raw)}catch{fail('GPU_RESPONSE_JSON_INVALID')}
       if(!value||typeof value!=='object'||Array.isArray(value))fail('GPU_RESPONSE_JSON_INVALID');
+      requireActive(signal);
       return snapshot(value);
-    }catch(error){if(error?.code===503)throw error;fail('GPU_UPSTREAM_UNAVAILABLE')}
+    }catch(error){requireActive(signal);if(error?.code===503)throw error;fail('GPU_UPSTREAM_UNAVAILABLE')}
     finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);}
   }
 
@@ -75,6 +80,7 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
       !ID.test(c.receiptId||'')||!Array.isArray(c.models)||c.models.length<1||c.models.length>128||
       c.models.some(id=>!ID.test(id))||new Set(c.models).size!==c.models.length)fail('GPU_QUALIFICATION_CONTRACT_INVALID');
     let verified=false;try{verified=await verifyGpuQualification({capabilities:c,endpoint:base,clientId:auth.clientId,tenantId:auth.tenantId})}catch{}
+    requireActive(signal);
     if(verified!==true)
       fail('GPU_QUALIFICATION_NOT_INDEPENDENTLY_VERIFIED');
     return c;
@@ -107,18 +113,21 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
     if(!bound)fail('GPU_TRUSTED_CONSUMER_BINDING_REQUIRED');
     if(!ID.test(modelId||'')||!ID.test(requestId)||!ID.test(sessionId||'')||typeof prompt!=='string'||!prompt.trim()||
       prompt.length>4096||!Number.isSafeInteger(maxNewTokens)||maxNewTokens<1||maxNewTokens>64)fail('GPU_GENERATION_REQUEST_INVALID');
+    requireActive(signal);
     const request=snapshot({modelId,prompt,requestId,sessionId,maxNewTokens});
     const auth=await principal('generate',{modelId,requestId,sessionId});
+    requireActive(signal);
     if(auth.clientId!==expectedClientId)fail('GPU_AUTHENTICATED_CLIENT_CHANGED');
     if(auth.tenantId!==expectedTenantId)fail('GPU_AUTHENTICATED_TENANT_CHANGED');
-    const c=await qualified(auth,signal);if(!c.models.includes(modelId))fail('GPU_MODEL_NOT_QUALIFIED');
-    const result=await call('/v1/generate',{auth,body:request,signal});const e=result.executionBinding;
+    const c=await qualified(auth,signal);requireActive(signal);if(!c.models.includes(modelId))fail('GPU_MODEL_NOT_QUALIFIED');
+    const result=await call('/v1/generate',{auth,body:request,signal});requireActive(signal);const e=result.executionBinding;
     if(result.serviceId!==SERVICE||result.modelId!==modelId||result.backend!=='LEEWAY_GPU'||
       result.requestId!==requestId||result.sessionId!==sessionId||result.execution!=='LEEWAY_QUANTIZED_WGSL_GRAPH'||
       result.canonicalReceiptIssued!==true||typeof result.text!=='string'||!result.text.trim()||result.text.length>12000||
       e?.requestId!==requestId||e?.sessionId!==sessionId||evidenceHashes.some(key=>!SHA.test(e?.[key]||'')))
       fail('GPU_EXECUTION_EVIDENCE_INCOMPLETE_OR_MISMATCHED');
     let verified=false;try{verified=await verifyGpuResult({request,result,qualification:c,endpoint:base,clientId:auth.clientId,tenantId:auth.tenantId})}catch{}
+    requireActive(signal);
     if(verified!==true)
       fail('GPU_RESULT_NOT_INDEPENDENTLY_VERIFIED');
     return snapshot({...result,verification:'TRUSTED_CONSUMER_VERIFIED'});

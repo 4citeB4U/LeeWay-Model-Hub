@@ -13,6 +13,7 @@ LICENSE: existing repository terms.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {resolve,join} from 'node:path';
+import http from 'node:http';
 import {pathToFileURL} from 'node:url';
 import {createQualifiedGpuClient} from '../src/qualified-gpu-client.mjs';
 const root=process.env.LEEWAY_TEST_GPU_ROOT;
@@ -74,7 +75,7 @@ async function fixture(){
     throw Error('UNEXPECTED_ROUTE');
    }catch(e){return Response.json({error:e.code||e.message},{status:409});}
  }});
- return {client,calls,executions,issued:()=>issued,verificationCalls:()=>verificationCalls,setClient:v=>{clientId=v;},setTenant:v=>{tenantId=v;}};
+ return {provider,client,calls,executions,issued:()=>issued,verificationCalls:()=>verificationCalls,setClient:v=>{clientId=v;},setTenant:v=>{tenantId=v;}};
 }
 test('actual pinned GPU provider and original Model Hub consumer agree on issued session and synthetic response',async t=>{
  const f=await fixture(),a=await f.client.activateModel({modelId:'fixture-model'});
@@ -103,4 +104,55 @@ test('changed authenticated tenant is rejected before transport generation',asyn
  f.setTenant('different-tenant');
  await assert.rejects(f.client.generate({modelId:'fixture-model',prompt:'a',sessionId:a.sessionId,maxNewTokens:1},{expectedClientId:a.clientId,expectedTenantId:a.tenantId}),/GPU_AUTHENTICATED_TENANT_CHANGED/);
  assert.equal(f.calls.filter(x=>x.path==='/v1/generate').length,0);assert.equal(f.executions.length,0);
+});
+
+// Actual original transport, not a newly invented network route.
+const bridgeRoot=process.env.LEEWAY_TEST_BRIDGE_ROOT;
+if(!bridgeRoot)throw Error('PINNED_BRIDGE_CHECKOUT_REQUIRED');
+const {createInferenceRoutes}=await import(pathToFileURL(join(resolve(bridgeRoot),'packages/leeway-gpu-service/inference-routes.mjs')).href);
+async function bridgeFixture(t){
+ const f=await fixture(),observed=[];
+ const proxy={
+   capabilities:f.provider.capabilities,
+   activateModel:(value,context)=>{observed.push({operation:'activate',principal:context.client});return f.provider.activateModel(value,context);},
+   generate:(value,context)=>{observed.push({operation:'generate',principal:context.client});return f.provider.generate(value,context);}
+ };
+ const routes=createInferenceRoutes({provider:proxy,enabled:()=>true,
+   authenticateClient:async({request})=>request.headers.authorization==='Bearer bridge-fixture-only'?{clientId:'fixture-client',tenantId:'fixture-tenant'}:null,
+   reply:(res,status,value)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));}});
+ const server=http.createServer(async(req,res)=>{
+   try{if(!await routes.handle(req,res,new URL(req.url,'http://'+req.headers.host),req.headers.host)){res.writeHead(404);res.end();}}
+   catch{res.writeHead(500);res.end();}
+ });
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const endpoint='http://127.0.0.1:'+server.address().port;
+ const client=createQualifiedGpuClient({endpoint,
+   authenticateGpuRequest:async()=>({clientId:'fixture-client',tenantId:'fixture-tenant',headers:{authorization:'Bearer bridge-fixture-only'}}),
+   verifyGpuQualification:async({capabilities})=>capabilities.receiptId==='fixture-only',
+   verifyGpuResult:async()=>{throw Error('MUST_NOT_REACH_VERIFIER');}});
+ const post=(path,value)=>fetch(endpoint+path,{method:'POST',headers:{authorization:'Bearer bridge-fixture-only','content-type':'application/json'},body:JSON.stringify(value)});
+ return {...f,observed,client,post};
+}
+test('current original Bridge drops authenticated tenant and strict GPU refuses activation through actual Hub HTTP consumer',async t=>{
+ const f=await bridgeFixture(t);
+ await assert.rejects(f.client.activateModel({modelId:'fixture-model'}),/GPU_UPSTREAM_HTTP_503/);
+ assert.equal(f.observed.length,1);
+ assert.deepEqual(f.observed[0].principal,{clientId:'fixture-client'});
+ assert.equal(f.executions.length,0);
+ const response=await f.post('/v1/models/activate',{modelId:'fixture-model'});
+ assert.equal(response.status,503);
+ assert.equal((await response.json()).code,'GPU_PROVIDER_AUTHENTICATED_TENANT_REQUIRED');
+ t.diagnostic('KNOWN_TRANSPORT_GAP_REPRODUCED: authenticated tenant discarded; activation denied; zero execution. This diagnostic PASS is NOT transport readiness.');
+});
+test('original Bridge rejects caller tenant override and has no team activation transport',async t=>{
+ const f=await bridgeFixture(t);
+ const override=await f.post('/v1/models/activate',{modelId:'fixture-model',tenantId:'fixture-tenant'});
+ assert.equal(override.status,400);
+ const team=await f.post('/v1/models/activate-team',{modelIds:['fixture-model'],parentTurnId:'fixture-turn'});
+ assert.equal(team.status,404);
+ const generate=await f.post('/v1/generate',{modelId:'fixture-model',prompt:'a',sessionId:'fixture-session',parentTurnId:'fixture-turn'});
+ assert.equal(generate.status,400);
+ assert.equal(f.observed.length,0);assert.equal(f.executions.length,0);
+ t.diagnostic('KNOWN_TEAM_TRANSPORT_GAP_REPRODUCED: team activation route absent, parentTurnId rejected; no bypass.');
 });

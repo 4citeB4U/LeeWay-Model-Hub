@@ -1,0 +1,28 @@
+# LEEWAY HEADER — DO NOT REMOVE
+# REGION: LEEWAY.MODEL_HUB.PROVIDER_SESSION.CI
+# TAG: LEEWAY.DIRECTIVE061.PROVIDER_SESSION.CONSUMER
+# WHO: ChatGPT outside support; WHAT: original Hub session regression
+# WHEN: 2026-12-16; WHERE: original Model Hub review branch
+# HOW: hosted syntax and full existing tests; WHY: coordinated GPU release
+name: Provider session contract
+on:
+  push:
+    branches: ['review/directive061-provider-issued-session-20261216']
+  pull_request:
+    paths:
+      - 'src/qualified-gpu-client.mjs'
+      - 'tests/qualified-gpu-client.test.mjs'
+      - '.github/workflows/provider-session-contract.yml'
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm run check
+      - run: npm test

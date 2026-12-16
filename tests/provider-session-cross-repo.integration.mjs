@@ -59,13 +59,13 @@ async function fixture(){
     ...Object.fromEntries(['formulaReceiptSha256','formulaReplaySha256','ldWmdReceiptSha256','continuumReceiptSha256',
      'postReceiptSha256','commitAttestationSha256','receiptLedgerReceiptSha256','learningLedgerReceiptSha256'].map(k=>[k,hash]))}};
  }});
- let clientId='fixture-client',verificationCalls=0,issued;
+ let clientId='fixture-client',tenantId='fixture-tenant',verificationCalls=0,issued;
  const client=createQualifiedGpuClient({endpoint:'https://gpu.example.invalid',
- authenticateGpuRequest:async()=>({clientId,headers:{authorization:'Bearer fixture-only'}}),
+ authenticateGpuRequest:async()=>({clientId,tenantId,headers:{authorization:'Bearer fixture-only'}}),
  verifyGpuQualification:async({capabilities})=>capabilities.receiptId==='fixture-only',
  verifyGpuResult:async({request,result})=>{verificationCalls++;return request.sessionId===result.sessionId&&result.text==='4';},
  fetchImpl:async(url,req)=>{
-   const path=new URL(url).pathname,body=req.body?JSON.parse(req.body):undefined,options={client:{clientId},signal:req.signal};
+   const path=new URL(url).pathname,body=req.body?JSON.parse(req.body):undefined,options={client:{clientId,tenantId},signal:req.signal};
    calls.push({path,body});
    try{
     if(path==='/v1/capabilities')return Response.json(await provider.capabilities());
@@ -74,26 +74,33 @@ async function fixture(){
     throw Error('UNEXPECTED_ROUTE');
    }catch(e){return Response.json({error:e.code||e.message},{status:409});}
  }});
- return {client,calls,executions,issued:()=>issued,verificationCalls:()=>verificationCalls,setClient:v=>{clientId=v;}};
+ return {client,calls,executions,issued:()=>issued,verificationCalls:()=>verificationCalls,setClient:v=>{clientId=v;},setTenant:v=>{tenantId=v;}};
 }
 test('actual pinned GPU provider and original Model Hub consumer agree on issued session and synthetic response',async t=>{
  const f=await fixture(),a=await f.client.activateModel({modelId:'fixture-model'});
  assert.equal(a.sessionId,f.issued().sessionId);
- const answer=await f.client.generate({modelId:'fixture-model',prompt:'a',requestId:'fixture-request',sessionId:a.sessionId,maxNewTokens:1},{expectedClientId:a.clientId});
+ const answer=await f.client.generate({modelId:'fixture-model',prompt:'a',requestId:'fixture-request',sessionId:a.sessionId,maxNewTokens:1},{expectedClientId:a.clientId,expectedTenantId:a.tenantId});
  assert.equal(answer.text,'4');assert.equal(answer.sessionId,a.sessionId);
  assert.equal(f.executions[0].sessionId,a.sessionId);assert.equal(f.verificationCalls(),1);
  t.diagnostic('Actual provider and consumer source executed; executor and verification receipts SYNTHETIC_FIXTURES_ONLY.');
 });
 test('invented or stale session never reaches the original executor boundary',async()=>{
  const f=await fixture(),a=await f.client.activateModel({modelId:'fixture-model'});
- await assert.rejects(f.client.generate({modelId:'fixture-model',prompt:'a',sessionId:'invented-id',maxNewTokens:1},{expectedClientId:a.clientId}),/GPU_UPSTREAM_HTTP_409/);
+ await assert.rejects(f.client.generate({modelId:'fixture-model',prompt:'a',sessionId:'invented-id',maxNewTokens:1},{expectedClientId:a.clientId,expectedTenantId:a.tenantId}),/GPU_UPSTREAM_HTTP_409/);
  const b=await f.client.activateModel({modelId:'fixture-model'});assert.notEqual(a.sessionId,b.sessionId);
- await assert.rejects(f.client.generate({modelId:'fixture-model',prompt:'a',sessionId:a.sessionId,maxNewTokens:1},{expectedClientId:a.clientId}),/GPU_UPSTREAM_HTTP_409/);
+ await assert.rejects(f.client.generate({modelId:'fixture-model',prompt:'a',sessionId:a.sessionId,maxNewTokens:1},{expectedClientId:a.clientId,expectedTenantId:a.tenantId}),/GPU_UPSTREAM_HTTP_409/);
  assert.equal(f.executions.length,0);assert.equal(f.verificationCalls(),0);
 });
 test('changed authenticated client is rejected before transport generation',async()=>{
  const f=await fixture(),a=await f.client.activateModel({modelId:'fixture-model'});
  f.setClient('different-client');
- await assert.rejects(f.client.generate({modelId:'fixture-model',prompt:'a',sessionId:a.sessionId,maxNewTokens:1},{expectedClientId:a.clientId}),/GPU_AUTHENTICATED_CLIENT_CHANGED/);
+ await assert.rejects(f.client.generate({modelId:'fixture-model',prompt:'a',sessionId:a.sessionId,maxNewTokens:1},{expectedClientId:a.clientId,expectedTenantId:a.tenantId}),/GPU_AUTHENTICATED_CLIENT_CHANGED/);
+ assert.equal(f.calls.filter(x=>x.path==='/v1/generate').length,0);assert.equal(f.executions.length,0);
+});
+
+test('changed authenticated tenant is rejected before transport generation',async()=>{
+ const f=await fixture(),a=await f.client.activateModel({modelId:'fixture-model'});
+ f.setTenant('different-tenant');
+ await assert.rejects(f.client.generate({modelId:'fixture-model',prompt:'a',sessionId:a.sessionId,maxNewTokens:1},{expectedClientId:a.clientId,expectedTenantId:a.tenantId}),/GPU_AUTHENTICATED_TENANT_CHANGED/);
  assert.equal(f.calls.filter(x=>x.path==='/v1/generate').length,0);assert.equal(f.executions.length,0);
 });

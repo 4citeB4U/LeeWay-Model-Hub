@@ -30,11 +30,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: 4citeB4U/LeeWay-Edge-GPU
-          ref: 41e7b597a7d982dcf78e9db8812eb825eb67659b
+          ref: c1548ab4a475e8280219d19369e54a16f144cc16
           path: .integration/gpu
           persist-credentials: false
       - name: Verify pinned producer revision
-        run: test "$(git -C .integration/gpu rev-parse HEAD)" = 41e7b597a7d982dcf78e9db8812eb825eb67659b
+        run: test "$(git -C .integration/gpu rev-parse HEAD)" = c1548ab4a475e8280219d19369e54a16f144cc16
       - uses: actions/checkout@v4
         with:
           repository: 4citeB4U/LEEWAY-DEVICE-BRIDGE

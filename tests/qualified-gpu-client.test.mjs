@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {createHub} from '../src/server.mjs';
-import {createQualifiedGpuClient} from '../src/qualified-gpu-client.mjs';
+import {createQualifiedGpuClient,getGpuGenerationOutcome,getGpuActivationOutcome} from '../src/qualified-gpu-client.mjs';
 
 const catalog={models:[{id:'fixture-model',displayName:'Fixture model',weightLicense:'fixture',ollama:'fixture:model'},
   {id:'other-model',displayName:'Other model',weightLicense:'fixture',ollama:'other:model'}]};
@@ -16,7 +16,7 @@ const fixture=(options={})=>{
   const capabilities={schema:'leeway.gpu.inference.v1',serviceId:'leeway.gpu.service',
     modelInference:true,gpuVerified:true,receiptId:'fixture-qualification',models:['fixture-model']};
   const startup={catalog,token:'owner-fixture',gpuUrl:'https://gpu.example.invalid/service',
-    authenticateGpuRequest:async()=>({clientId:'model-hub-fixture',headers:{authorization:'Bearer private-upstream-fixture'}}),
+    authenticateGpuRequest:async()=>({clientId:'model-hub-fixture',tenantId:'fixture-tenant',headers:{authorization:'Bearer private-upstream-fixture'}}),
     verifyGpuQualification:async({capabilities:c})=>c.receiptId==='fixture-qualification',
     verifyGpuResult:async context=>{verifiedResults.push(context);return context.result.text==='fixture-output';},
     fetchImpl:async(url,request={})=>{
@@ -25,7 +25,7 @@ const fixture=(options={})=>{
       if(url.endsWith('/v1/capabilities'))return Response.json(capabilities);
       if(url.endsWith('/v1/models/activate'))return Response.json(options.activation?.(body)||{
         serviceId:'leeway.gpu.service',modelId:body.modelId,activeModel:body.modelId,
-        backend:'LEEWAY_GPU',activation:'SELECTED_NO_MODEL_EXECUTION'});
+        backend:'LEEWAY_GPU',activation:'SELECTED_NO_MODEL_EXECUTION',sessionId:'provider-issued-session-1'});
       if(url.endsWith('/v1/generate')){
         await options.beforeGenerate?.({body,request});
         const result={serviceId:'leeway.gpu.service',modelId:body.modelId,backend:'LEEWAY_GPU',
@@ -80,6 +80,7 @@ test('authenticated qualified route preserves fresh request, session, and comple
   assert.equal(selected.status,200);const activation=await selected.json();
   assert.equal(activation.modelWarmState,'SELECTED_NO_MODEL_EXECUTION');
   assert.equal(activation.modelWarmRequestedAt,null);
+  assert.equal(activation.sessionId,'provider-issued-session-1');
   const response=await service.post('/v1/chat',{message:'fixture prompt',requestId:'request-1',sessionId:activation.sessionId,maxNewTokens:4});
   assert.equal(response.status,200);const answer=await response.json();
   assert.equal(answer.requestId,'request-1');assert.equal(answer.sessionId,activation.sessionId);
@@ -92,6 +93,7 @@ test('authenticated qualified route preserves fresh request, session, and comple
   assert.equal(answer.executionBinding.learningLedgerReceiptSha256,'a'.repeat(64));
   assert.equal(f.verifiedResults.length,1);assert.equal(f.verifiedResults[0].clientId,'model-hub-fixture');
   assert.equal(f.verifiedResults[0].request.prompt,'fixture prompt');
+  assert.equal(f.calls.find(call=>call.url.endsWith('/v1/generate')).body.sessionId,'provider-issued-session-1');
   assert.ok(f.calls.every(call=>call.headers.authorization==='Bearer private-upstream-fixture'));
   assert.ok(f.calls.every(call=>call.redirect==='error'));
   assert.ok(f.calls.every(call=>!(JSON.stringify(call.body)||'').includes('private-upstream-fixture')));
@@ -151,7 +153,7 @@ test('qualification is rechecked before each generation and removed models canno
 
 test('client identity drift and foreign sessions stop before generation',async()=>{
   let clientId='first-client';
-  const f=fixture({startup:{authenticateGpuRequest:async()=>({clientId,headers:{authorization:'Bearer test'}})}});
+  const f=fixture({startup:{authenticateGpuRequest:async()=>({clientId,tenantId:'fixture-tenant',headers:{authorization:'Bearer test'}})}});
   await f.hub.select('fixture-model','LEEWAY_GPU');
   await assert.rejects(()=>f.hub.infer('prompt',{sessionId:'foreign-session'}),/SESSION_MISMATCH/);
   clientId='different-client';await assert.rejects(()=>f.hub.infer('prompt'),/AUTHENTICATED_CLIENT_CHANGED/);
@@ -173,7 +175,7 @@ test('a generation holds the provider-selection lock until its request completes
 test('caller cancellation is propagated to the qualified GPU HTTP request',async()=>{
   let generatedSignal;
   const client=createQualifiedGpuClient({endpoint:'https://gpu.example.invalid',
-    authenticateGpuRequest:async()=>({clientId:'model-hub-fixture',headers:{authorization:'Bearer test'}}),
+    authenticateGpuRequest:async()=>({clientId:'model-hub-fixture',tenantId:'fixture-tenant',headers:{authorization:'Bearer test'}}),
     verifyGpuQualification:async()=>true,verifyGpuResult:async()=>true,
     fetchImpl:async(url,request={})=>{
       if(url.endsWith('/v1/capabilities'))return Response.json({schema:'leeway.gpu.inference.v1',serviceId:'leeway.gpu.service',
@@ -186,9 +188,9 @@ test('caller cancellation is propagated to the qualified GPU HTTP request',async
     }});
   const controller=new AbortController();
   const pending=client.generate({modelId:'fixture-model',prompt:'cancel me',sessionId:'session-1'},
-    {expectedClientId:'model-hub-fixture',signal:controller.signal});
+    {expectedClientId:'model-hub-fixture',expectedTenantId:'fixture-tenant',signal:controller.signal});
   await new Promise(resolve=>setImmediate(resolve));controller.abort();
-  await assert.rejects(pending,/UPSTREAM_UNAVAILABLE/);assert.equal(generatedSignal.aborted,true);
+  await assert.rejects(pending,/GPU_REQUEST_CANCELLED/);assert.equal(generatedSignal.aborted,true);
 });
 
 test('request JSON cannot supply a provider URL, credentials, verifier, or alternate model',async t=>{
@@ -205,4 +207,107 @@ test('endpoint adapters require HTTPS off-host and deny credential-bearing URLs'
     assert.throws(()=>createQualifiedGpuClient({endpoint}),/HTTPS_OR_LOOPBACK/);
   assert.doesNotThrow(()=>createQualifiedGpuClient({endpoint:'http://127.0.0.1:4178'}));
   assert.doesNotThrow(()=>createQualifiedGpuClient({endpoint:'https://gpu.example.invalid/service'}));
+});
+
+// LEEWAY REGION: LEEWAY.MODEL_HUB.PROVIDER_SESSION.REGRESSION
+// WHO: ChatGPT outside engineering support; WHEN: 2026-12-16.
+// WHAT: preserve original provider-issued identity; WHY: coordinated GPU #37 release.
+// WHERE: original consumer boundary; HOW: synthetic HTTP fixtures, no live grant.
+test('missing or malformed provider-issued activation session is rejected before generation',async()=>{
+  for(const sessionId of [undefined,null,'','has spaces',123,'x'.repeat(161)]){
+    const f=fixture({startup:{gpuRequired:true},activation:body=>({
+      serviceId:'leeway.gpu.service',modelId:body.modelId,activeModel:body.modelId,
+      backend:'LEEWAY_GPU',activation:'SELECTED_NO_MODEL_EXECUTION',sessionId})});
+    await assert.rejects(()=>f.hub.select('fixture-model'),/GPU_ACTIVATION_SESSION_INVALID/);
+    assert.equal(f.hub.getState().activeId,null);
+    assert.equal(f.calls.filter(call=>call.url.endsWith('/v1/generate')).length,0);
+  }
+});
+test('uncertain replacement activation invalidates same-scope prior selection',async t=>{
+  let issued='original-provider-session';
+  const f=fixture({startup:{gpuRequired:true},activation:body=>({
+    serviceId:'leeway.gpu.service',modelId:body.modelId,activeModel:body.modelId,
+    backend:'LEEWAY_GPU',activation:'SELECTED_NO_MODEL_EXECUTION',sessionId:issued})});
+  const service=await serve(f.hub,t);
+  assert.equal((await service.post('/v1/models/activate',{modelId:'fixture-model'})).status,200);
+  issued=undefined;
+  const failed=await service.post('/v1/models/activate',{modelId:'fixture-model'});
+  assert.equal(failed.status,503);
+  assert.deepEqual(await failed.json(),{error:'GPU_ACTIVATION_SESSION_INVALID',effectState:'UNKNOWN_RECONCILE',activationTransportAttempted:true,safeToRetry:false});
+  assert.equal(f.hub.getState().activeId,null);
+  await assert.rejects(()=>f.hub.infer('fixture prompt'),/ACTIVATE_MODEL_FIRST/);
+  assert.equal(f.calls.filter(x=>x.url.endsWith('/v1/generate')).length,0);
+});
+
+test('already-cancelled activation preserves prior selection and never reaches transport',async()=>{
+  const f=fixture({startup:{gpuRequired:true}});
+  await f.hub.select('fixture-model');
+  const controller=new AbortController();controller.abort();
+  const before=f.calls.length;
+  await assert.rejects(()=>f.hub.select('fixture-model','LEEWAY_GPU',{signal:controller.signal}),error=>{
+    assert.equal(error.message,'GPU_REQUEST_CANCELLED');
+    assert.equal(getGpuActivationOutcome(error).effectState,'NOT_DISPATCHED');
+    return true;
+  });
+  assert.equal(f.calls.length,before);
+  assert.equal(f.hub.getState().activeId,'fixture-model');
+  assert.equal((await f.hub.infer('fixture prompt')).sessionId,'provider-issued-session-1');
+});
+
+test('trusted tenant is mandatory and tenant drift stops before generation',async()=>{
+ let tenantId;
+ const f=fixture({startup:{gpuRequired:true,authenticateGpuRequest:async()=>({clientId:'shared-client',tenantId,headers:{authorization:'Bearer fixture-only'}})}});
+ await assert.rejects(()=>f.hub.select('fixture-model'),/GPU_AUTHENTICATION_CAPABILITY_REJECTED/);
+ assert.equal(f.calls.length,0);
+ tenantId='tenant-a';await f.hub.select('fixture-model');tenantId='tenant-b';
+ await assert.rejects(()=>f.hub.infer('fixture prompt'),/GPU_AUTHENTICATED_TENANT_CHANGED/);
+ assert.equal(f.calls.filter(call=>call.url.endsWith('/v1/generate')).length,0);
+});
+
+// Robert/Lex/Mac peer correction: local operation phase is not remote effect proof.
+test('generation failures preserve local correlation and reject automatic retry',async()=>{
+ for(const [stage,attempted] of [['pre-abort',false],['principal',false],['tenant',false],['qualification',false],['transport',true],['result',true],['verify',true],['late-abort',true]]){
+   const ctl=new AbortController();let calls=0,activated=false;
+   const f=fixture({startup:{
+     gpuRequired:true,
+     authenticateGpuRequest:async({operation})=>{
+       if(operation==='generate'&&stage==='principal')throw Error('private diagnostic');
+       return {clientId:'model-hub-fixture',tenantId:operation==='generate'&&stage==='tenant'?'other-tenant':'fixture-tenant',headers:{authorization:'Bearer fixture'}};
+     },
+     verifyGpuQualification:async()=>!(activated&&stage==='qualification'),
+     verifyGpuResult:async()=>stage!=='verify',
+   },beforeGenerate:()=>{calls++;if(stage==='transport')throw Error('private upstream error');if(stage==='late-abort')ctl.abort();},
+     mutateResult:r=>{if(stage==='result')r.requestId='untrusted-other';}});
+   const client=createQualifiedGpuClient({endpoint:f.startup.gpuUrl,...f.startup});
+   // Explicit endpoint is required by the consumer, and callbacks are fixture-only.
+   const a=await client.activateModel({modelId:'fixture-model'});activated=true;
+   if(stage==='pre-abort')ctl.abort();
+   await assert.rejects(()=>client.generate({modelId:'fixture-model',prompt:'test',requestId:'correlation-1',sessionId:a.sessionId},
+     {expectedClientId:a.clientId,expectedTenantId:a.tenantId,signal:ctl.signal}),error=>{
+       const outcome=getGpuGenerationOutcome(error);
+       assert.deepEqual(outcome,{requestId:'correlation-1',sessionId:a.sessionId,generationTransportAttempted:attempted,effectState:attempted?'UNKNOWN_RECONCILE':'NOT_DISPATCHED',safeToRetry:false},stage);
+       assert.ok(Object.isFrozen(outcome));assert.ok(!error.message.includes('private'));return true;
+     });
+   assert.equal(calls,attempted?1:0,stage);
+ }
+});
+test('authenticated Hub HTTP error preserves only safe local generation correlation',async t=>{
+ const f=fixture({startup:{gpuRequired:true},mutateResult:r=>{r.requestId='forged-upstream';r.effectState='NOT_DISPATCHED';r.safeToRetry=true;}});
+ const service=await serve(f.hub,t);
+ const a=await (await service.post('/v1/models/activate',{modelId:'fixture-model'})).json();
+ const res=await service.post('/v1/chat',{message:'test',requestId:'request-local',sessionId:a.sessionId});
+ assert.equal(res.status,503);assert.deepEqual(await res.json(),{
+   error:'GPU_EXECUTION_EVIDENCE_INCOMPLETE_OR_MISMATCHED',effectState:'UNKNOWN_RECONCILE',generationTransportAttempted:true,safeToRetry:false,requestId:'request-local',sessionId:a.sessionId});
+ const res2=await service.post('/v1/chat',{message:'test'});
+ const result=await res2.json();
+ assert.equal(result.effectState,'UNKNOWN_RECONCILE');assert.equal(result.safeToRetry,false);
+ assert.equal(typeof result.requestId,'string');assert.equal('sessionId' in result,false);
+});
+test('invalid identifiers and unrelated errors cannot create trusted generation metadata',async()=>{
+ const f=fixture(),client=createQualifiedGpuClient({endpoint:f.startup.gpuUrl,...f.startup});
+ const a=await client.activateModel({modelId:'fixture-model'});
+ await assert.rejects(()=>client.generate({modelId:'fixture-model',prompt:'test',requestId:{toString:()=> 'forged'},sessionId:a.sessionId}),error=>{
+   assert.equal(error.message,'GPU_GENERATION_REQUEST_INVALID');assert.equal(getGpuGenerationOutcome(error),null);return true;
+ });
+ assert.equal(getGpuGenerationOutcome(Object.assign(Error('fake'),{effectState:'UNKNOWN_RECONCILE'})),null);
 });

@@ -1,0 +1,50 @@
+# LEEWAY HEADER — DO NOT REMOVE
+# REGION: LEEWAY.MODEL_HUB.PROVIDER_SESSION.CI
+# TAG: LEEWAY.DIRECTIVE061.PROVIDER_SESSION.CONSUMER
+# WHO: ChatGPT outside support; WHAT: original Hub session regression
+# WHEN: 2026-12-16; WHERE: original Model Hub review branch
+# HOW: hosted syntax and full existing tests; WHY: coordinated GPU release
+name: Provider session contract
+on:
+  push:
+    branches: ['review/directive061-provider-issued-session-20261216']
+  pull_request:
+    paths:
+      - 'src/qualified-gpu-client.mjs'
+      - 'tests/qualified-gpu-client.test.mjs'
+      - 'tests/provider-session-cross-repo.integration.mjs'
+      - '.github/workflows/provider-session-contract.yml'
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm run check
+      - run: npm test
+      - uses: actions/checkout@v4
+        with:
+          repository: 4citeB4U/LeeWay-Edge-GPU
+          ref: c1548ab4a475e8280219d19369e54a16f144cc16
+          path: .integration/gpu
+          persist-credentials: false
+      - name: Verify pinned producer revision
+        run: test "$(git -C .integration/gpu rev-parse HEAD)" = c1548ab4a475e8280219d19369e54a16f144cc16
+      - uses: actions/checkout@v4
+        with:
+          repository: 4citeB4U/LEEWAY-DEVICE-BRIDGE
+          ref: fd8435d30a7da634e089829e9603f1623fad95a3
+          path: .integration/bridge
+          persist-credentials: false
+      - name: Verify pinned Bridge transport revision
+        run: test "$(git -C .integration/bridge rev-parse HEAD)" = fd8435d30a7da634e089829e9603f1623fad95a3
+      - name: Cross-repository provider and consumer integration
+        env:
+          LEEWAY_TEST_GPU_ROOT: .integration/gpu
+          LEEWAY_TEST_BRIDGE_ROOT: .integration/bridge
+        run: node --test tests/provider-session-cross-repo.integration.mjs

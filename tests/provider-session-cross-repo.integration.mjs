@@ -134,16 +134,14 @@ async function bridgeFixture(t){
  const post=(path,value)=>fetch(endpoint+path,{method:'POST',headers:{authorization:'Bearer bridge-fixture-only','content-type':'application/json'},body:JSON.stringify(value)});
  return {...f,observed,client,post};
 }
-test('current original Bridge drops authenticated tenant and strict GPU refuses activation through actual Hub HTTP consumer',async t=>{
- const f=await bridgeFixture(t);
- await assert.rejects(f.client.activateModel({modelId:'fixture-model'}),/GPU_UPSTREAM_HTTP_503/);
+test('corrected original Bridge preserves authenticated tenant for provider-issued activation through actual Hub HTTP consumer',async t=>{
+ const f=await bridgeFixture(t),a=await f.client.activateModel({modelId:'fixture-model'});
+ assert.equal(typeof a.sessionId,'string');assert.ok(a.sessionId.length>0);
+ assert.equal(a.tenantId,'fixture-tenant');assert.equal(a.clientId,'fixture-client');
  assert.equal(f.observed.length,1);
- assert.deepEqual(f.observed[0].principal,{clientId:'fixture-client'});
+ assert.deepEqual(f.observed[0].principal,{clientId:'fixture-client',tenantId:'fixture-tenant'});
  assert.equal(f.executions.length,0);
- const response=await f.post('/v1/models/activate',{modelId:'fixture-model'});
- assert.equal(response.status,503);
- assert.equal((await response.json()).code,'GPU_PROVIDER_AUTHENTICATED_TENANT_REQUIRED');
- t.diagnostic('KNOWN_TRANSPORT_GAP_REPRODUCED: authenticated tenant discarded; activation denied; zero execution. This diagnostic PASS is NOT transport readiness.');
+ t.diagnostic('PINNED_TRANSPORT_ACTIVATION: synthetic scoped selection only; no actual model execution or production authorization.');
 });
 test('original Bridge rejects caller tenant override and has no team activation transport',async t=>{
  const f=await bridgeFixture(t);

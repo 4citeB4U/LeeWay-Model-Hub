@@ -7,6 +7,8 @@ const ID=/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$/;
 const SHA=/^[a-f0-9]{64}$/;
 const validId=v=>typeof v==='string'&&ID.test(v);
 // Local correlation metadata only; not a remote receipt or proof of effect.
+const activationOutcomes=new WeakMap();
+export const getGpuActivationOutcome=error=>activationOutcomes.get(error)??null;
 const generationOutcomes=new WeakMap();
 export const getGpuGenerationOutcome=error=>generationOutcomes.get(error)??null;
 const evidenceHashes=['requestHash','resultHash','modelSha256','tokenizerSha256','implementationSha256',
@@ -100,17 +102,29 @@ export function createQualifiedGpuClient({endpoint='',token='',fetchImpl=fetch,
     }catch{return {bound:true,status:'UNAVAILABLE',gpuInferenceQualified:false,models:[],reason:'GPU_QUALIFICATION_UNAVAILABLE'};}
   }
 
-  async function activateModel({modelId}){
-    if(!bound)fail('GPU_TRUSTED_CONSUMER_BINDING_REQUIRED');
-    const auth=await principal('activate',{modelId});const c=await qualified(auth);
-    if(!c.models.includes(modelId))fail('GPU_MODEL_NOT_QUALIFIED');
-    const result=await call('/v1/models/activate',{auth,body:{modelId},timeout:70000});
-    if(result.serviceId!==SERVICE||result.modelId!==modelId||result.activeModel!==modelId||result.backend!=='LEEWAY_GPU'||
-      result.activation!=='SELECTED_NO_MODEL_EXECUTION')fail('GPU_ACTIVATION_IDENTITY_MISMATCH');
-    // The qualified provider owns the activation session. A Hub-generated UUID
-    // cannot authorize generation against a provider-issued selection.
-    if(typeof result.sessionId!=='string'||!ID.test(result.sessionId))fail('GPU_ACTIVATION_SESSION_INVALID');
-    return snapshot({...result,clientId:auth.clientId,tenantId:auth.tenantId});
+  async function activateModel({modelId},{signal}={}){
+    if(!validId(modelId))fail('GPU_ACTIVATION_REQUEST_INVALID');
+    let auth,activationTransportAttempted=false;
+    try{
+      if(!bound)fail('GPU_TRUSTED_CONSUMER_BINDING_REQUIRED');
+      requireActive(signal);
+      auth=await principal('activate',{modelId});requireActive(signal);
+      const c=await qualified(auth,signal);requireActive(signal);
+      if(!c.models.includes(modelId))fail('GPU_MODEL_NOT_QUALIFIED');
+      activationTransportAttempted=true;
+      const result=await call('/v1/models/activate',{auth,body:{modelId},timeout:70000,signal});
+      requireActive(signal);
+      if(result.serviceId!==SERVICE||result.modelId!==modelId||result.activeModel!==modelId||result.backend!=='LEEWAY_GPU'||
+        result.activation!=='SELECTED_NO_MODEL_EXECUTION')fail('GPU_ACTIVATION_IDENTITY_MISMATCH');
+      if(!validId(result.sessionId))fail('GPU_ACTIVATION_SESSION_INVALID');
+      return snapshot({...result,clientId:auth.clientId,tenantId:auth.tenantId});
+    }catch(cause){
+      const error=cause instanceof Error&&cause.code===503&&/^GPU_[A-Z0-9_]+$/.test(cause.message)?cause:
+        Object.assign(Error('GPU_ACTIVATION_FAILED'),{code:503});
+      activationOutcomes.set(error,Object.freeze({modelId,clientId:auth?.clientId??null,tenantId:auth?.tenantId??null,
+        activationTransportAttempted,effectState:activationTransportAttempted?'UNKNOWN_RECONCILE':'NOT_DISPATCHED',safeToRetry:false}));
+      throw error;
+    }
   }
 
   async function generate({modelId,prompt,requestId=randomUUID(),sessionId,maxNewTokens=32},{expectedClientId,expectedTenantId,signal}={}){

@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {createHub} from '../src/server.mjs';
-import {createQualifiedGpuClient,getGpuGenerationOutcome} from '../src/qualified-gpu-client.mjs';
+import {createQualifiedGpuClient,getGpuGenerationOutcome,getGpuActivationOutcome} from '../src/qualified-gpu-client.mjs';
 
 const catalog={models:[{id:'fixture-model',displayName:'Fixture model',weightLicense:'fixture',ollama:'fixture:model'},
   {id:'other-model',displayName:'Other model',weightLicense:'fixture',ollama:'other:model'}]};
@@ -223,18 +223,35 @@ test('missing or malformed provider-issued activation session is rejected before
     assert.equal(f.calls.filter(call=>call.url.endsWith('/v1/generate')).length,0);
   }
 });
-test('a failed replacement activation preserves the prior provider-issued session',async()=>{
+test('uncertain replacement activation invalidates same-scope prior selection',async t=>{
   let issued='original-provider-session';
   const f=fixture({startup:{gpuRequired:true},activation:body=>({
     serviceId:'leeway.gpu.service',modelId:body.modelId,activeModel:body.modelId,
     backend:'LEEWAY_GPU',activation:'SELECTED_NO_MODEL_EXECUTION',sessionId:issued})});
-  await f.hub.select('fixture-model');
+  const service=await serve(f.hub,t);
+  assert.equal((await service.post('/v1/models/activate',{modelId:'fixture-model'})).status,200);
   issued=undefined;
-  await assert.rejects(()=>f.hub.select('fixture-model'),/GPU_ACTIVATION_SESSION_INVALID/);
-  const output=await f.hub.infer('fixture prompt');
-  assert.equal(output.sessionId,'original-provider-session');
-  // Fixture only: live provider may invalidate previous selection on failed transport;
-  // its own strict session check remains authoritative.
+  const failed=await service.post('/v1/models/activate',{modelId:'fixture-model'});
+  assert.equal(failed.status,503);
+  assert.deepEqual(await failed.json(),{error:'GPU_ACTIVATION_SESSION_INVALID',effectState:'UNKNOWN_RECONCILE',activationTransportAttempted:true,safeToRetry:false});
+  assert.equal(f.hub.getState().activeId,null);
+  await assert.rejects(()=>f.hub.infer('fixture prompt'),/ACTIVATE_MODEL_FIRST/);
+  assert.equal(f.calls.filter(x=>x.url.endsWith('/v1/generate')).length,0);
+});
+
+test('already-cancelled activation preserves prior selection and never reaches transport',async()=>{
+  const f=fixture({startup:{gpuRequired:true}});
+  await f.hub.select('fixture-model');
+  const controller=new AbortController();controller.abort();
+  const before=f.calls.length;
+  await assert.rejects(()=>f.hub.select('fixture-model','LEEWAY_GPU',{signal:controller.signal}),error=>{
+    assert.equal(error.message,'GPU_REQUEST_CANCELLED');
+    assert.equal(getGpuActivationOutcome(error).effectState,'NOT_DISPATCHED');
+    return true;
+  });
+  assert.equal(f.calls.length,before);
+  assert.equal(f.hub.getState().activeId,'fixture-model');
+  assert.equal((await f.hub.infer('fixture prompt')).sessionId,'provider-issued-session-1');
 });
 
 test('trusted tenant is mandatory and tenant drift stops before generation',async()=>{

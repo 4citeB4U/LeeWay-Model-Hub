@@ -15,7 +15,7 @@ import http from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {randomBytes,timingSafeEqual} from 'node:crypto';
-import {createQualifiedGpuClient,getGpuGenerationOutcome} from './qualified-gpu-client.mjs';
+import {createQualifiedGpuClient,getGpuGenerationOutcome,getGpuActivationOutcome} from './qualified-gpu-client.mjs';
 
 const root = new URL('../', import.meta.url);
 const load = path => readFile(new URL(path, root), 'utf8');
@@ -117,7 +117,7 @@ export function createHub({catalog, token, ollamaUrl='http://127.0.0.1:11434',
         portableHandOff:'pocketpal://hub/run?repo_id='+encodeURIComponent(m.hfRepo)+'&filename='+encodeURIComponent(m.gguf)+'&source=leeway-model-hub'}));
     }
   };
-  const select=async(id,backend=provider)=>{
+  const select=async(id,backend=provider,{signal}={})=>{
     if(busy)throw Object.assign(Error('MODEL_SWITCH_BUSY'),{code:409});
     const model=choices.get(id);if(!model)throw Object.assign(Error('MODEL_NOT_ALLOWLISTED'),{code:400});
     if(backend!=='OLLAMA'&&backend!=='LEEWAY_GPU'&&backend!=='LEEWAY_GPU_PREVIEW')throw Object.assign(Error('BACKEND_NOT_SUPPORTED'),{code:400});
@@ -128,7 +128,7 @@ export function createHub({catalog, token, ollamaUrl='http://127.0.0.1:11434',
     try{
       let selectedGpuSession=null;
       if(backend==='LEEWAY_GPU'){
-        selectedGpuSession=await qualifiedGpu.activateModel({modelId:id});
+        selectedGpuSession=await qualifiedGpu.activateModel({modelId:id},{signal});
       }else if(backend==='LEEWAY_GPU_PREVIEW'){
         const preview=await gpuPreviewStatus();
         if(!preview.available)throw Object.assign(Error('LEEWAY_GPU_PREVIEW_UNAVAILABLE'),{code:503});
@@ -151,7 +151,14 @@ export function createHub({catalog, token, ollamaUrl='http://127.0.0.1:11434',
         modelWarmState:backend==='LEEWAY_GPU'?'SELECTED_NO_MODEL_EXECUTION':backend==='LEEWAY_GPU_PREVIEW'?'REMOTE_COLD_START_ON_FIRST_REQUEST':'WARM_REQUESTED',
         gpuProof:backend==='OLLAMA'?'NOT_PROVEN':backend==='LEEWAY_GPU_PREVIEW'?'REQUIRES_PER_REQUEST_FULL_VRAM_EVIDENCE':'QUALIFICATION_VERIFIED_REQUEST_EVIDENCE_REQUIRED',
         ...(gpuSession?{sessionId:gpuSession.sessionId}:{})};
-    }catch(e){lastError=safeError(e);throw e}finally{busy=false}
+    }catch(e){
+      const outcome=getGpuActivationOutcome(e);
+      if(outcome?.effectState==='UNKNOWN_RECONCILE'&&gpuSession&&
+        outcome.clientId===gpuSession.clientId&&outcome.tenantId===gpuSession.tenantId){
+        gpuSession=null;activeId=null;lastWarmTime=null;
+      }
+      lastError=safeError(e);throw e;
+    }finally{busy=false}
   };
   const infer=async(message,options={}, {signal}={})=>{
     if(busy)throw Object.assign(Error('MODEL_SWITCH_BUSY'),{code:409});
@@ -249,12 +256,13 @@ export function createHub({catalog, token, ollamaUrl='http://127.0.0.1:11434',
         req.once('aborted',abort);
         res.once('close',()=>{if(!res.writableEnded)abort();});
         const value=url.pathname==='/v1/models/activate'?
-          await select(body.modelId,body.backend??provider):
+          await select(body.modelId,body.backend??provider,{signal:abortController.signal}):
           await infer(body.message,Object.fromEntries(['requestId','sessionId','maxNewTokens'].filter(key=>body[key]!==undefined).map(key=>[key,body[key]])),
             {signal:abortController.signal});
         return json(res,200,value,origin,allowed);
       }catch(e){
         const outcome=url.pathname==='/v1/chat'?getGpuGenerationOutcome(e):null;
+        const activation=url.pathname==='/v1/models/activate'?getGpuActivationOutcome(e):null;
         // Only locally generated phase metadata, not a provider's unverified claim.
         // Never disclose a server-held selection ID to a caller who did not supply it.
         const correlation=outcome?{
@@ -262,7 +270,8 @@ export function createHub({catalog, token, ollamaUrl='http://127.0.0.1:11434',
           ...(body.requestId===outcome.requestId||(body.requestId===undefined&&outcome.generationTransportAttempted)?{requestId:outcome.requestId}:{}),
           ...(body.sessionId===outcome.sessionId?{sessionId:outcome.sessionId}:{})
         }:{};
-        return json(res,e.code||502,{error:safeError(e),...correlation},origin,allowed);
+        const activationState=activation?{effectState:activation.effectState,activationTransportAttempted:activation.activationTransportAttempted,safeToRetry:false}:{};
+        return json(res,e.code||502,{error:safeError(e),...correlation,...activationState},origin,allowed);
       }
     }
     return json(res,404,{error:'NOT_FOUND'},origin,allowed);
